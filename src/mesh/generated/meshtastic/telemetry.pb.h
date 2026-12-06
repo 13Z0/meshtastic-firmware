@@ -133,7 +133,7 @@ typedef enum _meshtastic_TelemetrySensorType {
     /* Analog Devices MAX31865 RTD-to-digital converter (PT100/PT1000) */
     meshtastic_TelemetrySensorType_MAX31865 = 59,
     /* Sensirion SGP40 VOC sensor, reporting a VOC Index via the Sensirion gas index algorithm */
-    meshtastic_TelemetrySensorType_SGP40 = 60
+    meshtastic_TelemetrySensorType_SGP40 = 61
 } meshtastic_TelemetrySensorType;
 
 /* Struct definitions */
