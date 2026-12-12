@@ -1917,19 +1917,21 @@ typedef struct _meshtastic_LoRaRegionPresetMap {
 
 /* Extra receive data a client asks the device to stream to it.
  Applies to the connection it is sent on and ends when that client disconnects; every flag
- is off when a client connects. Each message replaces the previous one. */
+ is off when a client connects. Each message replaces the previous one; all flags off ends it.
+ Ignored when sent before want_config_id, and by a device without support or room for
+ another subscribed client. */
 typedef struct _meshtastic_RxReportSubscription {
     /* Send an RxReport for every packet the device receives: the first copy and each repeat. */
     bool rx_reports;
-    /* Also deliver traceroutes addressed to other nodes as MeshPackets, as this device received
- them (before it adds itself to the route). */
+    /* Also deliver traceroutes addressed to other nodes as decoded MeshPackets, one per copy
+ received, with the route as heard (before this device adds itself to it). */
     bool overheard_traceroutes;
 } meshtastic_RxReportSubscription;
 
 /* One packet as this device received it: its header and receive metadata.
  The device sends one per copy it hears, the first and every repeat, so a client can see
- which neighbours relay what, and how well each copy arrived. Best effort: a report is
- dropped when the queue to the client is full. */
+ which neighbours relay what, and how well each copy arrived. Best effort: a client that
+ falls behind loses its oldest reports. */
 typedef struct _meshtastic_RxReport {
     /* The original sender, as in MeshPacket.from. */
     uint32_t from;
@@ -1952,7 +1954,7 @@ typedef struct _meshtastic_RxReport {
     uint32_t relay_node;
     /* Last byte of the node asked to relay this copy next, as in MeshPacket.next_hop; 0 for none. */
     uint32_t next_hop;
-    /* The channel hash from the packet header. */
+    /* The channel hash from the packet header; 0 when the packet arrived already decoded. */
     uint32_t channel;
     /* The sender asked for an acknowledgement, as in MeshPacket.want_ack. */
     bool want_ack;
@@ -1960,7 +1962,8 @@ typedef struct _meshtastic_RxReport {
     bool via_mqtt;
     /* How this copy reached the device. */
     meshtastic_MeshPacket_TransportMechanism transport_mechanism;
-    /* Size of the received frame in bytes, header included. */
+    /* Size of the received frame in bytes: the encrypted payload, plus the 16-byte header for a
+ LoRa copy; 0 when the packet arrived already decoded. */
     uint32_t size;
     /* The x of the LoRa coding rate 4/x read from this copy's LoRa header; 0 when unknown. */
     uint32_t coding_rate;
