@@ -913,7 +913,8 @@ typedef enum _meshtastic_DisplayInfo_PanelClass {
     meshtastic_DisplayInfo_PanelClass_HUB75 = 5
 } meshtastic_DisplayInfo_PanelClass;
 
-/* Whether this device could decrypt the packet. */
+/* Whether a channel key on this device decrypted the packet. PKI is not tried: a PKI direct
+ message reports NO_CHANNEL even when this device can read it. */
 typedef enum _meshtastic_RxReport_DecodeState {
     /* No channel or key on this device matched the packet. */
     meshtastic_RxReport_DecodeState_NO_CHANNEL = 0,
@@ -1916,22 +1917,25 @@ typedef struct _meshtastic_LoRaRegionPresetMap {
 } meshtastic_LoRaRegionPresetMap;
 
 /* Extra receive data a client asks the device to stream to it.
- Applies to the connection it is sent on and ends when that client disconnects; every flag
- is off when a client connects. Each message replaces the previous one; all flags off ends it.
- Ignored when sent before want_config_id, and by a device without support or room for
- another subscribed client. */
+ Applies to the connection it is sent on. Every flag is off after each want_config_id and
+ when the client disconnects, so a client sends this after requesting config, and again after
+ any later want_config_id. Each message replaces the previous one; all flags off ends it.
+ Ignored when sent before want_config_id. The device answers with
+ FromRadio.rx_report_subscription, holding what it put in effect. */
 typedef struct _meshtastic_RxReportSubscription {
     /* Send an RxReport for every packet the device receives: the first copy and each repeat. */
     bool rx_reports;
     /* Also deliver traceroutes addressed to other nodes as decoded MeshPackets, one per copy
- received, with the route as heard (before this device adds itself to it). */
+ received, with the route as heard (before this device adds itself to it). As in any
+ decoded MeshPacket, channel is the index of the channel that decrypted it. */
     bool overheard_traceroutes;
 } meshtastic_RxReportSubscription;
 
 /* One packet as this device received it: its header and receive metadata.
- The device sends one per copy it hears, the first and every repeat, so a client can see
- which neighbours relay what, and how well each copy arrived. Best effort: a client that
- falls behind loses its oldest reports. */
+ The device sends one per copy it receives, the first and every repeat, so a client can see
+ which neighbours relay what, and how well each copy arrived. Copies arriving by MQTT, UDP or
+ from a client count too; transport_mechanism says which. Best effort: a client that falls
+ behind loses its oldest reports. */
 typedef struct _meshtastic_RxReport {
     /* The original sender, as in MeshPacket.from. */
     uint32_t from;
@@ -1940,11 +1944,13 @@ typedef struct _meshtastic_RxReport {
     /* The packet id, as in MeshPacket.id. With `from`, it identifies the packet across copies. */
     uint32_t id;
     /* Milliseconds since this device booted, when this copy was received.
- Orders copies and times the gaps between them. */
+ Orders copies and times the gaps between them within one boot. Not a clock: it wraps
+ after about 49.7 days. */
     uint32_t rx_uptime_ms;
     /* SNR of this copy, in dB. */
     float rx_snr;
-    /* RSSI of this copy, in dBm; 0 when unknown. */
+    /* RSSI of this copy, in dBm; absent when unknown. 0 dBm is a real reading. */
+    bool has_rx_rssi;
     int32_t rx_rssi;
     /* Hop limit the sender set, as in MeshPacket.hop_start; 0 from firmware older than 2.3. */
     uint32_t hop_start;
@@ -1969,15 +1975,24 @@ typedef struct _meshtastic_RxReport {
     uint32_t coding_rate;
     /* Time on air of this copy as the radio measured it, in ms; 0 when unknown. */
     uint32_t airtime_ms;
-    /* The device had already heard this packet (same from and id): a repeat, which it does
- not process again. */
+    /* The device had already seen a packet with this from and id, which it does not process
+ again. Its own packets heard back from a relay are repeats too. Clients that need their
+ own grouping should key copies on from and id. */
     bool repeat;
-    /* Whether this device could decrypt the packet. */
+    /* Whether a channel key on this device decrypted the packet. */
     meshtastic_RxReport_DecodeState decode_state;
     /* The decoded payload's port; UNKNOWN_APP unless decode_state is DECODED. */
     meshtastic_PortNum portnum;
     /* The decoded Data.request_id; 0 when not decoded or none. A traceroute with one is a reply. */
     uint32_t request_id;
+    /* Counts every report the device makes, from 1 at boot; wraps. Every subscribed client gets
+ every report, so a gap between two a client receives is the number of reports it lost. */
+    uint32_t seq;
+    /* Index of the channel whose key decrypted this copy, or that a copy arriving decoded was
+ on; absent unless decode_state is DECODED. The header hash in `channel` can match more
+ than one channel. */
+    bool has_channel_index;
+    uint32_t channel_index;
 } meshtastic_RxReport;
 
 /* Packets from the radio to the phone will appear on the fromRadio characteristic.
@@ -2052,6 +2067,11 @@ typedef struct _meshtastic_FromRadio {
         /* One packet as this device's radio received it, first copy or repeat.
      Sent only while the client has asked for them (RxReportSubscription.rx_reports). */
         meshtastic_RxReport rx_report;
+        /* The device's answer to ToRadio.rx_report_subscription sent after want_config_id: what is
+     now in effect. All flags off when the device refused it (lockdown, no room for another
+     subscribed client, a build without receive reports). A subscription sent before the last
+     answer went out replaces that answer. Firmware without support sends no answer. */
+        meshtastic_RxReportSubscription rx_report_subscription;
     };
 } meshtastic_FromRadio;
 
@@ -2339,7 +2359,7 @@ extern "C" {
 #define meshtastic_LoRaRegionPresets_init_default {_meshtastic_Config_LoRaConfig_RegionCode_MIN, 0}
 #define meshtastic_LoRaRegionPresetMap_init_default {0, {meshtastic_LoRaPresetGroup_init_default, meshtastic_LoRaPresetGroup_init_default, meshtastic_LoRaPresetGroup_init_default, meshtastic_LoRaPresetGroup_init_default, meshtastic_LoRaPresetGroup_init_default, meshtastic_LoRaPresetGroup_init_default, meshtastic_LoRaPresetGroup_init_default, meshtastic_LoRaPresetGroup_init_default}, 0, {meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default, meshtastic_LoRaRegionPresets_init_default}}
 #define meshtastic_RxReportSubscription_init_default {0, 0}
-#define meshtastic_RxReport_init_default         {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, _meshtastic_MeshPacket_TransportMechanism_MIN, 0, 0, 0, 0, _meshtastic_RxReport_DecodeState_MIN, _meshtastic_PortNum_MIN, 0}
+#define meshtastic_RxReport_init_default         {0, 0, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, 0, 0, _meshtastic_MeshPacket_TransportMechanism_MIN, 0, 0, 0, 0, _meshtastic_RxReport_DecodeState_MIN, _meshtastic_PortNum_MIN, 0, 0, false, 0}
 #define meshtastic_Heartbeat_init_default        {0}
 #define meshtastic_NodeRemoteHardwarePin_init_default {0, false, meshtastic_RemoteHardwarePin_init_default}
 #define meshtastic_ChunkedPayload_init_default   {0, 0, 0, {0, {0}}}
@@ -2384,7 +2404,7 @@ extern "C" {
 #define meshtastic_LoRaRegionPresets_init_zero   {_meshtastic_Config_LoRaConfig_RegionCode_MIN, 0}
 #define meshtastic_LoRaRegionPresetMap_init_zero {0, {meshtastic_LoRaPresetGroup_init_zero, meshtastic_LoRaPresetGroup_init_zero, meshtastic_LoRaPresetGroup_init_zero, meshtastic_LoRaPresetGroup_init_zero, meshtastic_LoRaPresetGroup_init_zero, meshtastic_LoRaPresetGroup_init_zero, meshtastic_LoRaPresetGroup_init_zero, meshtastic_LoRaPresetGroup_init_zero}, 0, {meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero, meshtastic_LoRaRegionPresets_init_zero}}
 #define meshtastic_RxReportSubscription_init_zero {0, 0}
-#define meshtastic_RxReport_init_zero            {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, _meshtastic_MeshPacket_TransportMechanism_MIN, 0, 0, 0, 0, _meshtastic_RxReport_DecodeState_MIN, _meshtastic_PortNum_MIN, 0}
+#define meshtastic_RxReport_init_zero            {0, 0, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, 0, 0, _meshtastic_MeshPacket_TransportMechanism_MIN, 0, 0, 0, 0, _meshtastic_RxReport_DecodeState_MIN, _meshtastic_PortNum_MIN, 0, 0, false, 0}
 #define meshtastic_Heartbeat_init_zero           {0}
 #define meshtastic_NodeRemoteHardwarePin_init_zero {0, false, meshtastic_RemoteHardwarePin_init_zero}
 #define meshtastic_ChunkedPayload_init_zero      {0, 0, 0, {0, {0}}}
@@ -2654,6 +2674,8 @@ extern "C" {
 #define meshtastic_RxReport_decode_state_tag     19
 #define meshtastic_RxReport_portnum_tag          20
 #define meshtastic_RxReport_request_id_tag       21
+#define meshtastic_RxReport_seq_tag              22
+#define meshtastic_RxReport_channel_index_tag    23
 #define meshtastic_FromRadio_id_tag              1
 #define meshtastic_FromRadio_packet_tag          2
 #define meshtastic_FromRadio_my_info_tag         3
@@ -2676,6 +2698,7 @@ extern "C" {
 #define meshtastic_FromRadio_display_frame_tag   21
 #define meshtastic_FromRadio_display_palette_tag 22
 #define meshtastic_FromRadio_rx_report_tag       23
+#define meshtastic_FromRadio_rx_report_subscription_tag 24
 #define meshtastic_Heartbeat_nonce_tag           1
 #define meshtastic_ToRadio_packet_tag            1
 #define meshtastic_ToRadio_want_config_id_tag    3
@@ -2945,7 +2968,8 @@ X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,lockdown_status,lockdown_sta
 X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,region_presets,region_presets),  19) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,display_frame,display_frame),  21) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,display_palette,display_palette),  22) \
-X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,rx_report,rx_report),  23)
+X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,rx_report,rx_report),  23) \
+X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,rx_report_subscription,rx_report_subscription),  24)
 #define meshtastic_FromRadio_CALLBACK NULL
 #define meshtastic_FromRadio_DEFAULT NULL
 #define meshtastic_FromRadio_payload_variant_packet_MSGTYPE meshtastic_MeshPacket
@@ -2967,6 +2991,7 @@ X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,rx_report,rx_report),  23)
 #define meshtastic_FromRadio_payload_variant_display_frame_MSGTYPE meshtastic_DisplayFrame
 #define meshtastic_FromRadio_payload_variant_display_palette_MSGTYPE meshtastic_DisplayPalette
 #define meshtastic_FromRadio_payload_variant_rx_report_MSGTYPE meshtastic_RxReport
+#define meshtastic_FromRadio_payload_variant_rx_report_subscription_MSGTYPE meshtastic_RxReportSubscription
 
 #define meshtastic_DisplayFrame_FIELDLIST(X, a) \
 X(a, STATIC,   SINGULAR, UINT32,   width,             1) \
@@ -3172,7 +3197,7 @@ X(a, STATIC,   SINGULAR, FIXED32,  to,                2) \
 X(a, STATIC,   SINGULAR, FIXED32,  id,                3) \
 X(a, STATIC,   SINGULAR, UINT32,   rx_uptime_ms,      4) \
 X(a, STATIC,   SINGULAR, FLOAT,    rx_snr,            5) \
-X(a, STATIC,   SINGULAR, SINT32,   rx_rssi,           6) \
+X(a, STATIC,   OPTIONAL, SINT32,   rx_rssi,           6) \
 X(a, STATIC,   SINGULAR, UINT32,   hop_start,         7) \
 X(a, STATIC,   SINGULAR, UINT32,   hop_limit,         8) \
 X(a, STATIC,   SINGULAR, UINT32,   relay_node,        9) \
@@ -3187,7 +3212,9 @@ X(a, STATIC,   SINGULAR, UINT32,   airtime_ms,       17) \
 X(a, STATIC,   SINGULAR, BOOL,     repeat,           18) \
 X(a, STATIC,   SINGULAR, UENUM,    decode_state,     19) \
 X(a, STATIC,   SINGULAR, UENUM,    portnum,          20) \
-X(a, STATIC,   SINGULAR, FIXED32,  request_id,       21)
+X(a, STATIC,   SINGULAR, FIXED32,  request_id,       21) \
+X(a, STATIC,   SINGULAR, UINT32,   seq,              22) \
+X(a, STATIC,   OPTIONAL, UINT32,   channel_index,    23)
 #define meshtastic_RxReport_CALLBACK NULL
 #define meshtastic_RxReport_DEFAULT NULL
 
@@ -3359,7 +3386,7 @@ extern const pb_msgdesc_t meshtastic_ChunkedPayloadResponse_msg;
 #define meshtastic_RouteDiscovery_size           256
 #define meshtastic_Routing_size                  269
 #define meshtastic_RxReportSubscription_size     4
-#define meshtastic_RxReport_size                 104
+#define meshtastic_RxReport_size                 118
 #define meshtastic_StatusMessage_size            81
 #define meshtastic_StoreForwardPlusPlus_size     377
 #define meshtastic_ToRadio_size                  504

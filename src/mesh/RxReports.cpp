@@ -118,7 +118,8 @@ void RxReportStream::observe(const meshtastic_MeshPacket &p, bool repeat, NodeNu
     r.id = p.id;
     r.rx_uptime_ms = Time::getMillis();
     r.rx_snr = p.rx_snr;
-    r.rx_rssi = p.has_rx_rssi ? p.rx_rssi : 0;
+    r.has_rx_rssi = p.has_rx_rssi;
+    r.rx_rssi = p.rx_rssi;
     r.hop_start = p.hop_start;
     r.hop_limit = p.hop_limit;
     r.relay_node = p.relay_node;
@@ -129,10 +130,10 @@ void RxReportStream::observe(const meshtastic_MeshPacket &p, bool repeat, NodeNu
     r.repeat = repeat;
 
     meshtastic_Data data;
+    ChannelIndex chIndex = p.channel; // a packet that arrived decoded already carries its index
     if (p.which_payload_variant == meshtastic_MeshPacket_encrypted_tag) {
         r.channel = p.channel; // the hash, until something decodes it
         r.size = p.encrypted.size + (isLora(p.transport_mechanism) ? MESHTASTIC_HEADER_LENGTH : 0);
-        ChannelIndex chIndex;
         ChannelDecodeResult result;
         {
             concurrency::LockGuard g(cryptLock);
@@ -149,6 +150,8 @@ void RxReportStream::observe(const meshtastic_MeshPacket &p, bool repeat, NodeNu
     if (decoded) {
         r.portnum = data.portnum;
         r.request_id = data.request_id;
+        r.has_channel_index = true;
+        r.channel_index = chIndex;
     }
 
     // A copy before it is ours to change: a relay appends itself after this, and the client wants the route as heard
@@ -158,6 +161,7 @@ void RxReportStream::observe(const meshtastic_MeshPacket &p, bool repeat, NodeNu
         if (traceroute) {
             traceroute->decoded = data;
             traceroute->which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+            traceroute->channel = chIndex; // a decoded MeshPacket carries the channel index, not the hash
         }
     }
 
@@ -165,8 +169,10 @@ void RxReportStream::observe(const meshtastic_MeshPacket &p, bool repeat, NodeNu
         concurrency::LockGuard g(&lock);
         if (isLora(p.transport_mechanism))
             takeNoteLocked(p, r);
-        if (reportClients)
+        if (reportClients) {
+            r.seq = reportHead + 1; // every client reads every report, so a gap in seq is what it lost
             reports[reportHead++ % REPORT_SLOTS] = r;
+        }
         if (traceroute && tracerouteClients) {
             meshtastic_MeshPacket *&slot = traceroutes[tracerouteHead++ % TRACEROUTE_SLOTS];
             if (slot)

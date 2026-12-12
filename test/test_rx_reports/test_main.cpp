@@ -6,24 +6,31 @@
 //     RxReport fields built from each copy.
 //   - The tap at the top of Router::perhapsHandleReceived() (src/mesh/Router.cpp), which hands every copy,
 //     repeats included, to the stream ahead of the ignore lists and duplicate filtering.
-//   - PhoneAPI (src/mesh/PhoneAPI.cpp): ToRadio.rx_report_subscription, the drain into FromRadio.rx_report
-//     and FromRadio.packet, available(), and the release at close().
+//   - PhoneAPI (src/mesh/PhoneAPI.cpp): ToRadio.rx_report_subscription and its FromRadio.rx_report_subscription
+//     answer, the drain into FromRadio.rx_report and FromRadio.packet, available(), and the release at close().
 //
 // Why: a client mapping the mesh needs every copy the radio hears, and duplicate filtering drops all but
 // the first before modules or the phone see them. Overheard traceroutes (to another node) carry the route
 // as it stood on air, which the client cannot get any other way. Both are per connection: a client that
-// never asked must see no change, and a subscription must not outlive its connection.
+// never asked must see no change, and a subscription must not outlive its connection. A client must learn
+// whether its subscription took, and how many reports it lost when it fell behind.
 //
 // Regressions guarded:
 //   - Drop the Router tap, or move it below duplicate filtering, and repeats are never reported.
 //   - Compute `repeat` after the history update (or with it) and the first copy reads as a repeat.
 //   - Lose the decode-state mapping and an unknown-channel frame reads as decoded (or the reverse).
 //   - Forget to release at close() and a closed connection's subscription leaks into the next client.
+//   - Keep a subscription across a new want_config_id and a second app on the same serial port inherits it.
+//   - Leave the header hash in an overheard traceroute's `channel` and the client reads it as a channel index.
 //   - Accept a subscription before want_config and a client that never handshakes holds a slot forever.
 //   - Drop the per-client cursor clamp and a slow client reads stale slots after the ring wraps.
 //   - Start a new subscriber at 0 instead of the ring head and it replays another client's backlog.
 //   - Deliver a traceroute addressed to us through the stream and the client gets it twice.
 //   - Attach a coding-rate note to the wrong packet, or keep one past NOTE_MAX_AGE_MS.
+//   - Answer a refused subscription with the flags requested and the client waits for reports that never come.
+//   - Send the previous client's answer to the one that sent a new want_config_id.
+//   - Number reports per client, or skip one, and seq gaps stop counting the reports a client lost.
+//   - Report RSSI as present when the radio gave none, or a channel index for a frame we could not decrypt.
 
 #include "MeshTypes.h" // BEFORE TestUtil.h
 #include "TestUtil.h"
@@ -45,6 +52,7 @@ static constexpr PacketId REPLACE_ID = 0x5B000600;
 static constexpr PacketId TRACE_ID = 0x5B000700;
 static constexpr PacketId NOTE_ID = 0x5B000800;
 static constexpr PacketId OFF_ID = 0x5B000900;
+static constexpr PacketId RECONFIG_ID = 0x5B000A00;
 static constexpr NodeNum OTHER_NODE = 0x0E0E0E0E;
 
 class TestStreamAPI : public StreamAPI
@@ -97,8 +105,7 @@ static bool readOne(meshtastic_FromRadio &out)
     return true;
 }
 
-/// Handshake to STATE_SEND_PACKETS and read out everything queued.
-static void connect()
+static void sendWantConfig()
 {
     if (!nodeDB->getMeshNode(LOCAL_NODE))
         mockNodeDB->addNode(LOCAL_NODE); // the config dump sends our own record
@@ -106,6 +113,11 @@ static void connect()
     message.which_payload_variant = meshtastic_ToRadio_want_config_id_tag;
     message.want_config_id = 4242;
     sendToRadio(message);
+}
+
+/// Read the config dump up to and including config_complete_id, leaving whatever follows it queued.
+static void readThroughConfigComplete()
+{
     meshtastic_FromRadio msg;
     for (unsigned i = 0; i < 600; i++) {
         TEST_ASSERT_TRUE_MESSAGE(readOne(msg), "config dump stalled");
@@ -113,6 +125,14 @@ static void connect()
             break;
     }
     TEST_ASSERT_EQUAL(meshtastic_FromRadio_config_complete_id_tag, msg.which_payload_variant);
+}
+
+/// Handshake to STATE_SEND_PACKETS and read out everything queued.
+static void connect()
+{
+    sendWantConfig();
+    readThroughConfigComplete();
+    meshtastic_FromRadio msg;
     while (api->available() && readOne(msg)) {
     }
 }
@@ -120,6 +140,7 @@ static void connect()
 struct Drained {
     std::vector<meshtastic_RxReport> reports;
     std::vector<meshtastic_MeshPacket> traceroutes; // decoded TRACEROUTE_APP packets, from any source
+    std::vector<meshtastic_RxReportSubscription> answers;
 };
 
 static Drained drain()
@@ -135,8 +156,18 @@ static Drained drain()
                  msg.packet.which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
                  msg.packet.decoded.portnum == meshtastic_PortNum_TRACEROUTE_APP)
             d.traceroutes.push_back(msg.packet);
+        else if (msg.which_payload_variant == meshtastic_FromRadio_rx_report_subscription_tag)
+            d.answers.push_back(msg.rx_report_subscription);
     }
     return d;
+}
+
+static meshtastic_RxReportSubscription subscription(bool reports, bool traceroutes)
+{
+    meshtastic_RxReportSubscription s = meshtastic_RxReportSubscription_init_zero;
+    s.rx_reports = reports;
+    s.overheard_traceroutes = traceroutes;
+    return s;
 }
 
 static meshtastic_MeshPacket makeTraceroute(NodeNum to, PacketId id)
@@ -188,7 +219,9 @@ void test_rxReports_firstCopyAndRepeat_eachReported(void)
     TEST_ASSERT_EQUAL_HEX32(REPEAT_ID, a.id);
     TEST_ASSERT_EQUAL_HEX32(REPEAT_ID, b.id);
     TEST_ASSERT_EQUAL_FLOAT(7.25f, a.rx_snr);
+    TEST_ASSERT_TRUE(a.has_rx_rssi);
     TEST_ASSERT_EQUAL_INT32(-91, a.rx_rssi);
+    TEST_ASSERT_TRUE(b.has_rx_rssi);
     TEST_ASSERT_EQUAL_FLOAT(-3.5f, b.rx_snr);
     TEST_ASSERT_EQUAL_INT32(-110, b.rx_rssi);
     TEST_ASSERT_EQUAL_UINT32(2, a.hop_start);
@@ -202,7 +235,12 @@ void test_rxReports_firstCopyAndRepeat_eachReported(void)
     TEST_ASSERT_EQUAL(meshtastic_RxReport_DecodeState_DECODED, a.decode_state);
     TEST_ASSERT_EQUAL(meshtastic_RxReport_DecodeState_DECODED, b.decode_state);
     TEST_ASSERT_EQUAL(meshtastic_PortNum_TEXT_MESSAGE_APP, a.portnum);
+    TEST_ASSERT_TRUE_MESSAGE(a.has_channel_index, "a decrypted copy names its channel");
+    TEST_ASSERT_EQUAL_UINT32(0, a.channel_index);
+    TEST_ASSERT_TRUE(b.has_channel_index);
     TEST_ASSERT_GREATER_OR_EQUAL_UINT32(a.rx_uptime_ms, b.rx_uptime_ms);
+    TEST_ASSERT_NOT_EQUAL_UINT32(0, a.seq);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(a.seq + 1, b.seq, "consecutive reports carry consecutive seq");
 }
 
 // A frame on a channel we hold no key for is still reported, as NO_CHANNEL with its hash and no portnum.
@@ -220,6 +258,8 @@ void test_rxReports_unknownChannel_reportedAsNoChannel(void)
     TEST_ASSERT_EQUAL_HEX32(0xFE, d.reports[0].channel);
     TEST_ASSERT_EQUAL(meshtastic_PortNum_UNKNOWN_APP, d.reports[0].portnum);
     TEST_ASSERT_EQUAL_UINT32(16 + MESHTASTIC_HEADER_LENGTH, d.reports[0].size);
+    TEST_ASSERT_FALSE_MESSAGE(d.reports[0].has_channel_index, "no channel decrypted it, so there is no index");
+    TEST_ASSERT_FALSE_MESSAGE(d.reports[0].has_rx_rssi, "the radio gave no RSSI, so the report has none");
 }
 
 // The radio heard a sender on the ignore list, so the report says so even though the router drops it.
@@ -283,6 +323,49 @@ void test_rxReports_close_endsSubscription(void)
     TEST_ASSERT_EQUAL_size_t(0, drain().reports.size());
 }
 
+// A new want_config_id on the same PhoneAPI is a new client (a second app on the serial port before the
+// first timed out): it starts unsubscribed, and the answer meant for the old client is not sent to it.
+void test_rxReports_wantConfig_endsSubscription(void)
+{
+    connect();
+    subscribe(true, true); // its answer is left unread
+    TEST_ASSERT_TRUE(rxReports.active());
+    sendWantConfig();
+    TEST_ASSERT_FALSE_MESSAGE(rxReports.active(), "want_config_id must release the subscription");
+    readThroughConfigComplete();
+    runPipelineIngress(makeChannelBroadcastFrom(REMOTE_NODE, NODENUM_BROADCAST, RECONFIG_ID));
+    const Drained d = drain();
+    TEST_ASSERT_EQUAL_size_t(0, d.reports.size());
+    TEST_ASSERT_EQUAL_size_t_MESSAGE(0, d.answers.size(), "the old client's answer must not reach the new one");
+}
+
+// A subscription is answered once with what is in effect: the flags asked for when granted, all off when
+// the device has no room. One sent while config is still streaming is answered after config_complete_id,
+// and one sent before the last answer went out replaces that answer.
+void test_rxReports_subscription_answeredWithWhatIsInEffect(void)
+{
+    sendWantConfig();
+    subscribe(true, false);
+    readThroughConfigComplete();
+    Drained d = drain();
+    TEST_ASSERT_EQUAL_size_t(1, d.answers.size());
+    TEST_ASSERT_TRUE(d.answers[0].rx_reports);
+    TEST_ASSERT_FALSE(d.answers[0].overheard_traceroutes);
+    TEST_ASSERT_EQUAL_size_t_MESSAGE(0, drain().answers.size(), "one answer per subscription");
+
+    subscribe(false, false); // releases this client's slot
+    int others[RxReportStream::MAX_CLIENTS];
+    for (int &other : others)
+        TEST_ASSERT_TRUE(rxReports.subscribe(&other, subscription(true, false)));
+    subscribe(true, true);
+    d = drain();
+    for (int &other : others)
+        rxReports.release(&other);
+    TEST_ASSERT_EQUAL_size_t(1, d.answers.size());
+    TEST_ASSERT_FALSE_MESSAGE(d.answers[0].rx_reports, "a refused subscription is answered with every flag off");
+    TEST_ASSERT_FALSE(d.answers[0].overheard_traceroutes);
+}
+
 // Before want_config there is no connection for the subscription to end with, so it is ignored.
 void test_rxReports_beforeWantConfig_ignored(void)
 {
@@ -305,7 +388,9 @@ void test_rxReports_overheardTraceroute_deliveredPerCopy(void)
 
     Drained d = drain();
     TEST_ASSERT_EQUAL_size_t(2, d.traceroutes.size());
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(0, overheard.channel, "the heard frame must carry a hash that differs from index 0");
     for (const meshtastic_MeshPacket &p : d.traceroutes) {
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, p.channel, "a decoded traceroute carries the channel index, not the hash");
         TEST_ASSERT_EQUAL_HEX32(REMOTE_NODE, p.from);
         TEST_ASSERT_EQUAL_HEX32(OTHER_NODE, p.to);
         TEST_ASSERT_EQUAL_HEX32(TRACE_ID, p.id);
@@ -361,14 +446,6 @@ static meshtastic_MeshPacket makeHeard(PacketId id)
     return p;
 }
 
-static meshtastic_RxReportSubscription subscription(bool reports, bool traceroutes)
-{
-    meshtastic_RxReportSubscription s = meshtastic_RxReportSubscription_init_zero;
-    s.rx_reports = reports;
-    s.overheard_traceroutes = traceroutes;
-    return s;
-}
-
 static std::vector<uint32_t> reportIds(RxReportStream &s, const void *client)
 {
     std::vector<uint32_t> ids;
@@ -396,6 +473,25 @@ void test_rxReports_slowClient_losesOldestOnly(void)
     for (size_t i = 0; i < ids.size(); i++)
         TEST_ASSERT_EQUAL_UINT32(1000 + 3 + i, ids[i]);
     TEST_ASSERT_FALSE(s.hasFor(&client));
+}
+
+// seq numbers every report the device makes, so the gap between two a client reads is how many it lost.
+void test_rxReports_seq_gapCountsLostReports(void)
+{
+    RxReportStream s;
+    int client;
+    s.subscribe(&client, subscription(true, false));
+    meshtastic_FromRadio out;
+    s.observe(makeHeard(1500), false, LOCAL_NODE);
+    TEST_ASSERT_TRUE(s.nextFor(&client, out));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, out.rx_report.seq, "the first report is seq 1");
+    for (uint32_t i = 0; i < RxReportStream::REPORT_SLOTS + 3; i++)
+        s.observe(makeHeard(1501 + i), false, LOCAL_NODE);
+    TEST_ASSERT_TRUE(s.nextFor(&client, out));
+    TEST_ASSERT_EQUAL_HEX32(1504, out.rx_report.id);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(5, out.rx_report.seq, "seq 2 to 4 were overwritten unread: a gap of 3");
+    TEST_ASSERT_TRUE(s.nextFor(&client, out));
+    TEST_ASSERT_EQUAL_UINT32(6, out.rx_report.seq);
 }
 
 // Each client reads every report on its own cursor; one that joins later starts at what arrives next.
@@ -484,10 +580,13 @@ void setup()
     RUN_TEST(test_rxReports_notSubscribedOrOff_nothingStreamed);
     RUN_TEST(test_rxReports_subscriptionReplacesPrevious);
     RUN_TEST(test_rxReports_close_endsSubscription);
+    RUN_TEST(test_rxReports_wantConfig_endsSubscription);
+    RUN_TEST(test_rxReports_subscription_answeredWithWhatIsInEffect);
     RUN_TEST(test_rxReports_beforeWantConfig_ignored);
     RUN_TEST(test_rxReports_overheardTraceroute_deliveredPerCopy);
     RUN_TEST(test_rxReports_loraNote_attachedToItsPacket);
     RUN_TEST(test_rxReports_slowClient_losesOldestOnly);
+    RUN_TEST(test_rxReports_seq_gapCountsLostReports);
     RUN_TEST(test_rxReports_clients_haveIndependentCursors);
     RUN_TEST(test_rxReports_clientSlots_refuseWhenFull);
     RUN_TEST(test_rxReports_tracerouteToUs_notStreamed);
