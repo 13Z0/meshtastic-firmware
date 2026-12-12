@@ -1383,12 +1383,13 @@ class Touch_FT6336_Wire : public ITouch
   public:
     bool init(void) override
     {
+        // Arduino's calls, not lgfx's: the core routes expander pins (SCREEN_TOUCH_RST is one)
         if (!_resetDone && _cfg.pin_rst >= 0) {
-            pinMode(_cfg.pin_rst, OUTPUT);
-            digitalWrite(_cfg.pin_rst, LOW);
-            delay(10);
-            digitalWrite(_cfg.pin_rst, HIGH);
-            delay(300); // FT6336U start-up time before it answers on I2C
+            ::pinMode(_cfg.pin_rst, OUTPUT);
+            ::digitalWrite(_cfg.pin_rst, LOW);
+            ::delay(10);
+            ::digitalWrite(_cfg.pin_rst, HIGH);
+            ::delay(300); // FT6336U start-up time before it answers on I2C
         }
         _resetDone = true;
         return true;
